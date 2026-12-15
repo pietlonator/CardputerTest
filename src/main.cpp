@@ -5,110 +5,159 @@
 
 USBCDC PhotonUSB;
 
-String rxLine;
+// USB-Diagnose
+volatile bool usbStarted = false;
+volatile bool usbSuspended = false;
+volatile bool cdcConnected = false;
+volatile bool dtr = false;
+volatile bool rts = false;
+
+volatile uint32_t usbEvents = 0;
+volatile uint32_t cdcEvents = 0;
+
+volatile uint32_t lastEventTime = 0;
+volatile int32_t lastEventId = -1;
+volatile bool lastEventWasCDC = false;
+
+// Daten
+String rxLine = "";
 String lastRx = "(keine Daten)";
 String lastHex = "(keine Daten)";
 String lastTx = "(nichts gesendet)";
-String usbEvent = "START";
 
 uint32_t rxBytes = 0;
 uint32_t txBytes = 0;
+
 uint32_t lastDraw = 0;
 
-bool usbConnected = false;
-bool dirty = true;
-
-void usbEventCallback(
+void usbCallback(
     void* arg,
     esp_event_base_t event_base,
     int32_t event_id,
     void* event_data
 ) {
     if (event_base == ARDUINO_USB_EVENTS) {
+
+        usbEvents++;
+        lastEventId = event_id;
+        lastEventWasCDC = false;
+        lastEventTime = millis();
+
         switch (event_id) {
+
             case ARDUINO_USB_STARTED_EVENT:
-                usbEvent = "USB STARTED";
+                usbStarted = true;
+                usbSuspended = false;
                 break;
 
             case ARDUINO_USB_STOPPED_EVENT:
-                usbEvent = "USB STOPPED";
-                usbConnected = false;
+                usbStarted = false;
+                usbSuspended = false;
+                cdcConnected = false;
+                dtr = false;
+                rts = false;
                 break;
 
             case ARDUINO_USB_SUSPEND_EVENT:
-                usbEvent = "USB SUSPEND";
+                usbSuspended = true;
                 break;
 
             case ARDUINO_USB_RESUME_EVENT:
-                usbEvent = "USB RESUME";
+                usbSuspended = false;
                 break;
         }
     }
 
     if (event_base == ARDUINO_USB_CDC_EVENTS) {
+
+        cdcEvents++;
+        lastEventId = event_id;
+        lastEventWasCDC = true;
+        lastEventTime = millis();
+
         switch (event_id) {
+
             case ARDUINO_USB_CDC_CONNECTED_EVENT:
-                usbEvent = "CDC CONNECTED";
+                cdcConnected = true;
                 break;
 
             case ARDUINO_USB_CDC_DISCONNECTED_EVENT:
-                usbEvent = "CDC DISCONNECTED";
-                usbConnected = false;
+                cdcConnected = false;
+                dtr = false;
+                rts = false;
                 break;
 
-            case ARDUINO_USB_CDC_LINE_STATE_EVENT:
-                usbEvent = "CDC LINE STATE";
+            case ARDUINO_USB_CDC_LINE_STATE_EVENT: {
+                auto* data =
+                    (arduino_usb_cdc_event_data_t*)event_data;
+
+                if (data != nullptr) {
+                    dtr = data->line_state.dtr;
+                    rts = data->line_state.rts;
+                }
+
                 break;
+            }
         }
     }
-
-    dirty = true;
 }
 
-void redraw() {
+void drawScreen() {
+
     auto &d = M5Cardputer.Display;
 
     d.fillScreen(TFT_BLACK);
     d.setTextSize(1);
-    d.setTextWrap(true);
+    d.setTextWrap(false);
     d.setCursor(2, 2);
 
     d.setTextColor(TFT_CYAN);
-    d.println("PHOTON USB DIAG v0.2");
+    d.println("PHOTON USB DIAG v0.3");
 
-    d.setTextColor(usbConnected ? TFT_GREEN : TFT_RED);
-    d.printf("USB: %s\n",
-             usbConnected ? "OFFEN" : "WARTET");
+    d.setTextColor(usbStarted ? TFT_GREEN : TFT_RED);
+    d.printf("USB Stack: %s\n",
+             usbStarted ? "STARTED" : "STOPPED");
 
-    d.setTextColor(TFT_YELLOW);
-    d.print("Event: ");
-    d.println(usbEvent.substring(0, 26));
+    d.setTextColor(cdcConnected ? TFT_GREEN : TFT_RED);
+    d.printf("CDC: %s\n",
+             cdcConnected ? "CONNECTED" : "WAITING");
 
     d.setTextColor(TFT_WHITE);
-    d.printf("RX: %lu  TX: %lu\n",
+    d.printf("DTR:%d RTS:%d SUSP:%d\n",
+             dtr, rts, usbSuspended);
+
+    d.printf("Events USB:%lu CDC:%lu\n",
+             (unsigned long)usbEvents,
+             (unsigned long)cdcEvents);
+
+    d.printf("Last: %s %ld\n",
+             lastEventWasCDC ? "CDC" : "USB",
+             (long)lastEventId);
+
+    d.printf("RX:%lu TX:%lu\n",
              (unsigned long)rxBytes,
              (unsigned long)txBytes);
 
     d.setTextColor(TFT_GREEN);
-    d.println("RX ASCII:");
-    d.println(lastRx.substring(0, 55));
+    d.print("RX: ");
+    d.println(lastRx.substring(0, 32));
 
     d.setTextColor(TFT_CYAN);
-    d.println("RX HEX:");
-    d.println(lastHex.substring(0, 55));
+    d.print("HEX: ");
+    d.println(lastHex.substring(0, 32));
 
     d.setTextColor(TFT_YELLOW);
     d.print("TX: ");
-    d.println(lastTx.substring(0, 28));
+    d.println(lastTx.substring(0, 32));
 
     d.setTextColor(TFT_WHITE);
-    d.println("ENTER = PING senden");
+    d.println("ENTER = PING");
 
-    dirty = false;
     lastDraw = millis();
 }
 
 void sendPing() {
+
     const char msg[] = "PING\n";
 
     size_t n = PhotonUSB.write(
@@ -119,40 +168,33 @@ void sendPing() {
     txBytes += n;
 
     if (n == sizeof(msg) - 1) {
-        lastTx = "PING gesendet";
+        lastTx = "PING geschrieben";
     } else {
-        lastTx = "PING nicht gesendet";
+        lastTx = "PING Fehler";
     }
-
-    dirty = true;
 }
 
 void setup() {
+
     auto cfg = M5.config();
 
     M5Cardputer.begin(cfg, true);
 
     M5Cardputer.Display.setRotation(1);
-    M5Cardputer.Display.setTextWrap(true);
+    M5Cardputer.Display.setTextWrap(false);
 
-    USB.onEvent(usbEventCallback);
-    PhotonUSB.onEvent(usbEventCallback);
+    USB.onEvent(usbCallback);
+    PhotonUSB.onEvent(usbCallback);
 
     PhotonUSB.begin(115200);
     USB.begin();
 
-    redraw();
+    drawScreen();
 }
 
 void loop() {
+
     M5Cardputer.update();
-
-    bool connectedNow = (bool)PhotonUSB;
-
-    if (connectedNow != usbConnected) {
-        usbConnected = connectedNow;
-        dirty = true;
-    }
 
     for (int i = 0;
          i < 256 && PhotonUSB.available();
@@ -165,33 +207,52 @@ void loop() {
         rxBytes++;
 
         char hex[5];
-        snprintf(hex, sizeof(hex), "%02X ", c & 0xFF);
+
+        snprintf(
+            hex,
+            sizeof(hex),
+            "%02X ",
+            c & 0xFF
+        );
 
         lastHex += hex;
 
         if (lastHex.length() > 100) {
-            lastHex.remove(0, lastHex.length() - 100);
+            lastHex.remove(
+                0,
+                lastHex.length() - 100
+            );
         }
 
         if (c == '\n' || c == '\r') {
+
             if (rxLine.length()) {
                 lastRx = rxLine;
                 rxLine = "";
             }
+
         } else if (c >= 32 && c <= 126) {
+
             if (rxLine.length() < 120) {
                 rxLine += (char)c;
             }
+
         } else {
+
             if (rxLine.length() < 110) {
+
                 char tmp[7];
-                snprintf(tmp, sizeof(tmp),
-                         "<%02X>", c & 0xFF);
+
+                snprintf(
+                    tmp,
+                    sizeof(tmp),
+                    "<%02X>",
+                    c & 0xFF
+                );
+
                 rxLine += tmp;
             }
         }
-
-        dirty = true;
     }
 
     if (M5Cardputer.Keyboard.isChange() &&
@@ -202,12 +263,13 @@ void loop() {
         }
     }
 
-    if (dirty && millis() - lastDraw > 100) {
+    if (millis() - lastDraw > 250) {
+
         if (rxLine.length()) {
             lastRx = rxLine;
         }
 
-        redraw();
+        drawScreen();
     }
 
     delay(5);
