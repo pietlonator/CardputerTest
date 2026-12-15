@@ -2,12 +2,12 @@
 #include <M5Cardputer.h>
 #include "USB.h"
 #include "USBCDC.h"
+#include "tusb.h"
 
 USBCDC PhotonUSB;
 
-// USB-Diagnose
+// USB-Status
 volatile bool usbStarted = false;
-volatile bool usbSuspended = false;
 volatile bool cdcConnected = false;
 volatile bool dtr = false;
 volatile bool rts = false;
@@ -15,11 +15,10 @@ volatile bool rts = false;
 volatile uint32_t usbEvents = 0;
 volatile uint32_t cdcEvents = 0;
 
-volatile uint32_t lastEventTime = 0;
-volatile int32_t lastEventId = -1;
-volatile bool lastEventWasCDC = false;
+volatile int32_t lastUsbEvent = -1;
+volatile int32_t lastCdcEvent = -1;
 
-// Daten
+// Empfang / Senden
 String rxLine = "";
 String lastRx = "(keine Daten)";
 String lastHex = "(keine Daten)";
@@ -27,9 +26,12 @@ String lastTx = "(nichts gesendet)";
 
 uint32_t rxBytes = 0;
 uint32_t txBytes = 0;
-
 uint32_t lastDraw = 0;
 
+bool previousMounted = false;
+uint32_t mountChanges = 0;
+
+// USB-Ereignisse
 void usbCallback(
     void* arg,
     esp_event_base_t event_base,
@@ -39,31 +41,19 @@ void usbCallback(
     if (event_base == ARDUINO_USB_EVENTS) {
 
         usbEvents++;
-        lastEventId = event_id;
-        lastEventWasCDC = false;
-        lastEventTime = millis();
+        lastUsbEvent = event_id;
 
         switch (event_id) {
 
             case ARDUINO_USB_STARTED_EVENT:
                 usbStarted = true;
-                usbSuspended = false;
                 break;
 
             case ARDUINO_USB_STOPPED_EVENT:
                 usbStarted = false;
-                usbSuspended = false;
                 cdcConnected = false;
                 dtr = false;
                 rts = false;
-                break;
-
-            case ARDUINO_USB_SUSPEND_EVENT:
-                usbSuspended = true;
-                break;
-
-            case ARDUINO_USB_RESUME_EVENT:
-                usbSuspended = false;
                 break;
         }
     }
@@ -71,9 +61,7 @@ void usbCallback(
     if (event_base == ARDUINO_USB_CDC_EVENTS) {
 
         cdcEvents++;
-        lastEventId = event_id;
-        lastEventWasCDC = true;
-        lastEventTime = millis();
+        lastCdcEvent = event_id;
 
         switch (event_id) {
 
@@ -88,6 +76,7 @@ void usbCallback(
                 break;
 
             case ARDUINO_USB_CDC_LINE_STATE_EVENT: {
+
                 auto* data =
                     (arduino_usb_cdc_event_data_t*)event_data;
 
@@ -106,33 +95,51 @@ void drawScreen() {
 
     auto &d = M5Cardputer.Display;
 
+    bool mounted = tud_mounted();
+    bool suspended = tud_suspended();
+    bool connected = tud_connected();
+
     d.fillScreen(TFT_BLACK);
     d.setTextSize(1);
     d.setTextWrap(false);
     d.setCursor(2, 2);
 
     d.setTextColor(TFT_CYAN);
-    d.println("PHOTON USB DIAG v0.3");
+    d.println("PHOTON USB DIAG v0.4");
 
     d.setTextColor(usbStarted ? TFT_GREEN : TFT_RED);
     d.printf("USB Stack: %s\n",
              usbStarted ? "STARTED" : "STOPPED");
+
+    d.setTextColor(connected ? TFT_GREEN : TFT_RED);
+    d.printf("Connected: %s\n",
+             connected ? "YES" : "NO");
+
+    d.setTextColor(mounted ? TFT_GREEN : TFT_RED);
+    d.printf("Mounted: %s\n",
+             mounted ? "YES" : "NO");
+
+    d.setTextColor(TFT_WHITE);
+    d.printf("Suspended: %s\n",
+             suspended ? "YES" : "NO");
 
     d.setTextColor(cdcConnected ? TFT_GREEN : TFT_RED);
     d.printf("CDC: %s\n",
              cdcConnected ? "CONNECTED" : "WAITING");
 
     d.setTextColor(TFT_WHITE);
-    d.printf("DTR:%d RTS:%d SUSP:%d\n",
-             dtr, rts, usbSuspended);
+    d.printf("DTR:%d RTS:%d\n", dtr, rts);
 
-    d.printf("Events USB:%lu CDC:%lu\n",
+    d.printf("USB Ev:%lu CDC Ev:%lu\n",
              (unsigned long)usbEvents,
              (unsigned long)cdcEvents);
 
-    d.printf("Last: %s %ld\n",
-             lastEventWasCDC ? "CDC" : "USB",
-             (long)lastEventId);
+    d.printf("Last USB:%ld CDC:%ld\n",
+             (long)lastUsbEvent,
+             (long)lastCdcEvent);
+
+    d.printf("Mount changes:%lu\n",
+             (unsigned long)mountChanges);
 
     d.printf("RX:%lu TX:%lu\n",
              (unsigned long)rxBytes,
@@ -140,15 +147,15 @@ void drawScreen() {
 
     d.setTextColor(TFT_GREEN);
     d.print("RX: ");
-    d.println(lastRx.substring(0, 32));
+    d.println(lastRx.substring(0, 30));
 
     d.setTextColor(TFT_CYAN);
     d.print("HEX: ");
-    d.println(lastHex.substring(0, 32));
+    d.println(lastHex.substring(0, 30));
 
     d.setTextColor(TFT_YELLOW);
     d.print("TX: ");
-    d.println(lastTx.substring(0, 32));
+    d.println(lastTx.substring(0, 30));
 
     d.setTextColor(TFT_WHITE);
     d.println("ENTER = PING");
@@ -189,6 +196,8 @@ void setup() {
     PhotonUSB.begin(115200);
     USB.begin();
 
+    previousMounted = tud_mounted();
+
     drawScreen();
 }
 
@@ -196,6 +205,15 @@ void loop() {
 
     M5Cardputer.update();
 
+    // TinyUSB-Enumeration überwachen
+    bool mounted = tud_mounted();
+
+    if (mounted != previousMounted) {
+        previousMounted = mounted;
+        mountChanges++;
+    }
+
+    // USB-Daten empfangen
     for (int i = 0;
          i < 256 && PhotonUSB.available();
          i++) {
@@ -255,6 +273,7 @@ void loop() {
         }
     }
 
+    // PING senden
     if (M5Cardputer.Keyboard.isChange() &&
         M5Cardputer.Keyboard.isPressed()) {
 
@@ -263,6 +282,7 @@ void loop() {
         }
     }
 
+    // Anzeige aktualisieren
     if (millis() - lastDraw > 250) {
 
         if (rxLine.length()) {
