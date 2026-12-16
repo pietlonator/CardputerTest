@@ -106,7 +106,7 @@ void drawScreen() {
     d.setCursor(2, 2);
 
     d.setTextColor(TFT_CYAN);
-    d.println("PHOTON DAP TEST v0.5");
+    d.println("PHOTON DAP TEST v0.6");
 
     d.setTextColor(usbStarted ? TFT_GREEN : TFT_RED);
     d.printf("USB Stack: %s\n",
@@ -165,20 +165,29 @@ void drawScreen() {
 }
 
 void sendPing() {
-
     const char msg[] = "PING\n";
+    constexpr uint8_t cdcInstance = 0; // First CDC function, NOT USB interface 1.
+    const size_t len = sizeof(msg) - 1;
 
-    size_t n = PhotonUSB.write(
-        (const uint8_t*)msg,
-        sizeof(msg) - 1
-    );
+    if (!tud_ready()) {
+        lastTx = "USB nicht bereit";
+        return;
+    }
+    if (tud_cdc_n_write_available(cdcInstance) < len) {
+        tud_cdc_n_write_flush(cdcInstance);
+        lastTx = "TX-Puffer voll";
+        return;
+    }
 
-    txBytes += n;
-
-    if (n == sizeof(msg) - 1) {
-        lastTx = "PING geschrieben";
+    // Photon leaves DTR low. Arduino USBCDC::write refuses that case.
+    // TinyUSB can queue and submit bulk data without requiring DTR.
+    const size_t n = tud_cdc_n_write(cdcInstance, msg, len);
+    tud_cdc_n_write_flush(cdcInstance);
+    txBytes += n; // Queued bytes, not an acknowledgement from the Photon app.
+    if (n == len) {
+        lastTx = "PING gepuffert";
     } else {
-        lastTx = "PING Fehler";
+        lastTx = "Teilweise: " + String((unsigned int)n);
     }
 }
 
@@ -214,6 +223,9 @@ void loop() {
         previousMounted = mounted;
         mountChanges++;
     }
+
+    // Retry queued USB IN transfers; do not gate on DTR or CDC CONNECTED.
+    if (tud_ready()) tud_cdc_n_write_flush(0);
 
     // USB-Daten empfangen
     for (int i = 0;
