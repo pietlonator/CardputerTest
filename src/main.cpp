@@ -3,6 +3,7 @@
 #include "USB.h"
 #include "USBCDC.h"
 #include "tusb.h"
+#include "daplink_compat.h"
 
 USBCDC PhotonUSB;
 
@@ -105,7 +106,7 @@ void drawScreen() {
     d.setCursor(2, 2);
 
     d.setTextColor(TFT_CYAN);
-    d.println("PHOTON USB DIAG v0.4");
+    d.println("PHOTON DAP TEST v0.5");
 
     d.setTextColor(usbStarted ? TFT_GREEN : TFT_RED);
     d.printf("USB Stack: %s\n",
@@ -193,6 +194,7 @@ void setup() {
     USB.onEvent(usbCallback);
     PhotonUSB.onEvent(usbCallback);
 
+    beginDAPLinkCompatibility();
     PhotonUSB.begin(115200);
     USB.begin();
 
